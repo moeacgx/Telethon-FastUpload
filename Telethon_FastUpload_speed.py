@@ -1,6 +1,5 @@
 import argparse
 import asyncio
-import hashlib
 import os
 import sys
 import time
@@ -11,11 +10,18 @@ from urllib.parse import urlparse
 from dotenv import load_dotenv
 from telethon import TelegramClient
 
+from fast_upload import upload_file
+
 MB = 1024 * 1024
 
 
 def _env_proxy_url() -> Optional[str]:
-    enabled = os.getenv("PROXY_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
+    enabled = os.getenv("PROXY_ENABLED", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
     if not enabled:
         return None
     host = os.getenv("PROXY_HOST")
@@ -75,6 +81,8 @@ def _make_progress_printer(label: str, min_interval_sec: float = 0.5):
         inst = (db / MB) / dt if dt > 0 else 0.0
         avg = (current / MB) / (now - start) if now > start else 0.0
         percent = (current / total * 100) if total else 0.0
+        if current < total:
+            percent = min(percent, 99.99)
         sys.stdout.write(
             f"\r{label} {current / MB:8.2f}/{total / MB:8.2f} MB {percent:6.2f}% inst {inst:6.2f} MB/s avg {avg:6.2f} MB/s"
         )
@@ -101,7 +109,9 @@ def _prompt_yes_no(prompt: str, default_yes: bool = True) -> bool:
         print("请输入 y 或 n")
 
 
-def _prompt_int(prompt: str, default: Optional[int] = None, min_value: Optional[int] = None) -> Optional[int]:
+def _prompt_int(
+    prompt: str, default: Optional[int] = None, min_value: Optional[int] = None
+) -> Optional[int]:
     hint = f"（默认 {default}）" if default is not None else "（留空表示默认）"
     while True:
         s = input(f"{prompt}{hint}: ").strip()
@@ -128,46 +138,13 @@ async def fasttelethon_upload_file_tuned(
     """
     使用 FastTelethon 的多连接并行上传，但本地读取用 512KB 分片，避免 1KB 读取导致 Python 端变慢。
     """
-    import FastTelethonhelper  # noqa: F401  # 确保其把 FastTelethon.py 加入 sys.path
-    import FastTelethon  # type: ignore
-
-    from telethon import helpers
-    from telethon.tl.types import InputFile, InputFileBig
-
-    file_size = file_path.stat().st_size
-    file_id = helpers.generate_random_long()
-    part_count = (file_size + part_size - 1) // part_size
-    is_large = file_size > 10 * 1024 * 1024
-
-    uploader = FastTelethon.ParallelTransferrer(client)  # type: ignore[attr-defined]
-    await uploader._init_upload(  # type: ignore[attr-defined]
-        connections=connections or uploader._get_connection_count(file_size),  # type: ignore[attr-defined]
-        file_id=file_id,
-        part_count=part_count,
-        big=is_large,
+    return await upload_file(
+        client=client,
+        file_path=file_path,
+        progress_callback=progress_callback,
+        connections=connections,
+        part_size=part_size,
     )
-
-    uploaded = 0
-    md5 = hashlib.md5()
-    with open(file_path, "rb") as f:
-        while True:
-            chunk = f.read(part_size)
-            if not chunk:
-                break
-            await uploader.upload(chunk)
-            uploaded += len(chunk)
-            if not is_large:
-                md5.update(chunk)
-            if progress_callback:
-                try:
-                    progress_callback(uploaded, file_size)
-                except Exception:
-                    pass
-
-    await uploader.finish_upload()
-    if is_large:
-        return InputFileBig(file_id, part_count, file_path.name)
-    return InputFile(file_id, part_count, file_path.name, md5.hexdigest())
 
 
 async def main_async(args: argparse.Namespace) -> int:
@@ -235,29 +212,46 @@ async def main_async(args: argparse.Namespace) -> int:
                 progress_callback=progress_cb,
                 connections=args.connections,
             )
-            await client.send_file(target, tgfile, supports_streaming=True)
             t1 = time.monotonic()
 
             sec = t1 - t0
             avg = (size / MB) / sec if sec > 0 else 0.0
-            print(f"完成: {path.name} 用时 {sec:.2f}s 平均 {avg:.2f} MB/s")
-
             total_bytes += size
             total_sec += sec
+            print(f"上传确认完成: {path.name} 用时 {sec:.2f}s 平均 {avg:.2f} MB/s")
+
+            try:
+                await client.send_file(target, tgfile, supports_streaming=True)
+            except BaseException as error:
+                if hasattr(error, "add_note"):
+                    error.add_note(f"stage=send_file file={path.name}")
+                print(
+                    f"消息发送失败: {path.name}（stage=send_file {type(error).__name__}: {error}）"
+                )
+                raise
+            print(f"消息发送完成: {path.name}")
 
         total_avg = (total_bytes / MB) / total_sec if total_sec > 0 else 0.0
-        print(f"\n总计: {total_bytes / MB:.2f} MB / {total_sec:.2f}s = {total_avg:.2f} MB/s")
+        print(
+            f"\n总计: {total_bytes / MB:.2f} MB / {total_sec:.2f}s = {total_avg:.2f} MB/s"
+        )
         return 0
     finally:
         await client.disconnect()
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="FastTelethon 多连接上传测速示例（读取 .env + 现有 session）")
-    p.add_argument("--limit", type=int, default=None, help="最多上传多少个文件（默认全部）")
+    p = argparse.ArgumentParser(
+        description="FastTelethon 多连接上传测速示例（读取 .env + 现有 session）"
+    )
+    p.add_argument(
+        "--limit", type=int, default=None, help="最多上传多少个文件（默认全部）"
+    )
     p.add_argument("--recursive", action="store_true", help="递归扫描 downloads 子目录")
     p.add_argument("--no-proxy", action="store_true", help="忽略 .env 的代理配置")
-    p.add_argument("--connections", type=int, default=None, help="强制连接数（默认按文件大小自动）")
+    p.add_argument(
+        "--connections", type=int, default=None, help="强制连接数（默认按文件大小自动）"
+    )
     return p.parse_args()
 
 
@@ -266,7 +260,9 @@ def main() -> None:
         print("交互模式：无需参数，按提示输入即可。\n")
         args = argparse.Namespace()
         args.limit = _prompt_int("最多上传多少个文件", default=None, min_value=1)
-        args.recursive = _prompt_yes_no("递归扫描 downloads 子目录？", default_yes=False)
+        args.recursive = _prompt_yes_no(
+            "递归扫描 downloads 子目录？", default_yes=False
+        )
         args.no_proxy = _prompt_yes_no("忽略代理（--no-proxy）？", default_yes=True)
         args.connections = _prompt_int("连接数（建议 8~20）", default=16, min_value=1)
     else:
