@@ -87,7 +87,9 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
         self.network.start()
         self.addCleanup(self.network.stop)
         self.progress = []
-        self.error_log = self.enterContext(patch.object(transport.log, "error"))
+        error_log_patch = patch.object(transport.log, "error")
+        self.error_log = error_log_patch.start()
+        self.addCleanup(error_log_patch.stop)
 
     async def upload(self, connections=2, part_size=1024, callback=None):
         return await speed.fasttelethon_upload_file_tuned(
